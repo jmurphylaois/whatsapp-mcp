@@ -83,7 +83,16 @@ func TestVoiceNoteQueue(t *testing.T) {
 	}
 	f.expect("not retried", next(), "")
 
-	// Deleting a voice note deletes what it said, even if it's still being worked on
+	// A deleted voice note keeps its transcript, and can still get one
+	doomed := f.voiceNote("DOOMED", start.Add(4*time.Hour))
+	if err := f.store.markDeleted(doomed.id, doomed.chatJID, start); err != nil {
+		t.Fatal(err)
+	}
+	f.expect("deleted but kept", next(), "DOOMED")
+	f.store.eraseDeleted = true
+	f.expect("deleted and erased", next(), "")
+
+	// When erasing, deleting a voice note deletes what it said, even if it's still being worked on
 	if err := f.store.markDeleted(newer.id, newer.chatJID, start); err != nil {
 		t.Fatal(err)
 	}

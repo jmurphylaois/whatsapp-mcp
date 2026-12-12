@@ -140,7 +140,9 @@ To use another model, set `WHISPER_MODEL` to its full path. To turn transcriptio
 
 ### Edited and deleted messages
 
-If someone edits a message, the new text replaces the old. If they delete it, the bridge erases its text, transcript and media link, and shows Claude only that there was a message. Files you had already downloaded are not removed.
+If someone edits a message, the new text replaces the old. If they delete it, your copy is kept, and Claude sees that the sender deleted it.
+
+To erase deleted messages instead, set `WHATSAPP_ERASE_DELETED=on` when you start the bridge. Their text, transcript and media link are then removed for good. Files you had already downloaded, and quotes in other people's replies, are not removed.
 
 Messages stored by an older version of the bridge don't have captions, replies or reactions. To get them, link your phone again so that WhatsApp sends its history. How far back that goes is up to WhatsApp.
 

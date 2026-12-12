@@ -137,8 +137,23 @@ func TestEdits(t *testing.T) {
 	f.expect("edits aren't messages", f.text("SELECT COUNT(*) FROM messages"), "2")
 }
 
-func TestDeletes(t *testing.T) {
+func TestDeletesAreKept(t *testing.T) {
 	f := newFixture(t)
+	f.receive(group, patLID, false, "A", 0, text("original"))
+	f.receive(group, samPhone, false, "R", 1, react("A", "👍"))
+	f.receive(group, patPhone, false, "D", 2, revoke("A"))
+	f.expect("kept", f.content("A"), "original")
+	f.expect("marked", f.text("SELECT deleted_at IS NOT NULL FROM messages WHERE id = 'A'"), "1")
+	f.expect("reactions", f.text("SELECT COUNT(*) FROM reactions"), "1")
+
+	// Still marked if the original is delivered again
+	f.receive(group, patLID, false, "A", 0, text("original"))
+	f.expect("still marked", f.text("SELECT deleted_at IS NOT NULL FROM messages WHERE id = 'A'"), "1")
+}
+
+func TestDeletesAreErased(t *testing.T) {
+	f := newFixture(t)
+	f.store.eraseDeleted = true
 	f.receive(group, patLID, false, "A", 0, text("secret"))
 	f.receive(group, samPhone, false, "R", 1, react("A", "👍"))
 
@@ -194,7 +209,8 @@ func TestHistory(t *testing.T) {
 	if _, err := storeHistoryMessage(f.client, f.store, patLID, web); err != nil {
 		t.Fatal(err)
 	}
-	f.expect("deleted", f.content("A"), "")
+	f.expect("kept", f.content("A"), "a caption")
+	f.expect("marked", f.text("SELECT deleted_at IS NOT NULL FROM messages WHERE id = 'A'"), "1")
 
 	// Older history must not move the chat back in time
 	if err := f.store.StoreChat(patLID.String(), "Pat", start.Add(-time.Hour)); err != nil {

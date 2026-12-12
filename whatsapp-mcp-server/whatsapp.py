@@ -140,6 +140,7 @@ class Message:
     reply_to_text: Optional[str] = None
     edited: bool = False
     deleted: bool = False
+    erased: bool = False
     transcript: Optional[str] = None
     reactions: List[Reaction] = field(default_factory=list)
 
@@ -207,7 +208,7 @@ def load_messages(conn: sqlite3.Connection, conditions: str, params: list) -> Li
     # These columns are missing until the updated bridge has run once
     present = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
     extra = ", ".join(f"messages.{c}" if c in present else "NULL"
-                      for c in ("quoted_sender", "quoted_text", "quoted_id", "edited_at", "deleted_at"))
+                      for c in ("quoted_sender", "quoted_text", "quoted_id", "edited_at", "deleted_at", "filename"))
     rows = conn.execute(f"""
         SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me,
             chats.jid, messages.id, messages.media_type, {extra}
@@ -235,7 +236,8 @@ def load_messages(conn: sqlite3.Connection, conditions: str, params: list) -> Li
             sender_name="Me" if row[4] else name_of(row[1]),
             reply_to_sender=name_of(row[8]) if row[8] else None,
             reply_to_text=row[9] if row[10] else None,
-            edited=row[11] is not None, deleted=row[12] is not None)
+            edited=row[11] is not None, deleted=row[12] is not None,
+            erased=row[12] is not None and not row[3] and not (row[7] and row[13]))
         if reactions_stored:
             message.reactions = [
                 Reaction(emoji, "Me" if from_me else name_of(sender))
@@ -257,8 +259,10 @@ def format_message(message: Message, show_chat_info: bool = True) -> str:
         output += f"Chat: {message.chat_name} "
     output += f"From: {message.sender_name or message.sender}: "
 
-    if message.deleted:
+    if message.erased:
         return output + "[deleted message]\n"
+    if message.deleted:
+        output += "[the sender later deleted this message] "
     if message.reply_to_text is not None:
         quoted = " ".join(message.reply_to_text.split())
         if len(quoted) > 100:

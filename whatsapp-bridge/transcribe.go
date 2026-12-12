@@ -125,10 +125,10 @@ func (store *MessageStore) nextVoiceNote(since time.Time) (voiceNote, bool) {
 	err := store.db.QueryRow(`
 		SELECT m.id, m.chat_jid FROM messages m
 		LEFT JOIN transcripts t ON t.message_id = m.id AND t.chat_jid = m.chat_jid
-		WHERE m.media_type = 'audio' AND m.deleted_at IS NULL AND datetime(m.timestamp) > datetime(?)
+		WHERE m.media_type = 'audio' AND (m.deleted_at IS NULL OR NOT ?) AND datetime(m.timestamp) > datetime(?)
 			AND (t.message_id IS NULL OR (t.text IS NULL AND t.attempts < ?))
 		ORDER BY COALESCE(t.attempts, 0), datetime(m.timestamp) DESC LIMIT 1`,
-		since.UTC().Format("2006-01-02 15:04:05"), transcribeAttempts).Scan(&note.id, &note.chatJID)
+		store.eraseDeleted, since.UTC().Format("2006-01-02 15:04:05"), transcribeAttempts).Scan(&note.id, &note.chatJID)
 	return note, err == nil
 }
 
@@ -140,14 +140,14 @@ func (store *MessageStore) transcript(note voiceNote) (string, bool) {
 }
 
 // saveTranscript stores the text, or counts a failed attempt if text is nil.
-// It does nothing if the message has been deleted in the meantime.
+// It does nothing if the message has been erased in the meantime.
 func (store *MessageStore) saveTranscript(note voiceNote, text *string) error {
 	_, err := store.db.Exec(`
 		INSERT INTO transcripts (message_id, chat_jid, text, attempts)
-		SELECT id, chat_jid, ?, 1 FROM messages WHERE id = ? AND chat_jid = ? AND deleted_at IS NULL
+		SELECT id, chat_jid, ?, 1 FROM messages WHERE id = ? AND chat_jid = ? AND (deleted_at IS NULL OR NOT ?)
 		ON CONFLICT (message_id, chat_jid) DO UPDATE SET
 			text = COALESCE(excluded.text, text), attempts = attempts + 1`,
-		text, note.id, note.chatJID)
+		text, note.id, note.chatJID, store.eraseDeleted)
 	return err
 }
 

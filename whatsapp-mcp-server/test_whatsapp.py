@@ -139,6 +139,9 @@ class WhatsAppTest(unittest.TestCase):
         self.assertIn('From: Me: [replying to Pat: "group one"] yes, that one [edited] [reactions: 👍 Pat, 😀 Me]\n', text)
         self.assertIn("From: Pat: [deleted message]\n", text)
         self.assertIn('From: Pat: [replying to Me: "yes"] ok\n', text)
+        self.run_sql("UPDATE messages SET deleted_at = '2026-01-04 13:00:00+00:00' WHERE id = '3'")
+        self.assertIn("From: Pat: [the sender later deleted this message] group one\n",
+                      whatsapp.list_messages(chat_jid=GROUP, include_context=False))
         context = whatsapp.get_message_context("5", 1, 1)
         self.assertEqual((context.before[0].id, context.after[0].id), ("4", "6"))
         self.assertEqual(context.message.reactions[0].sender, "Pat")

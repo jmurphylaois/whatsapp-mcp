@@ -21,6 +21,8 @@ import (
 const (
 	maxQuoteRunes = 300
 	maxNameRunes  = 100
+
+	eraseDeletedEnv = "WHATSAPP_ERASE_DELETED" // "on" erases deleted messages
 )
 
 var errNotAllowed = errors.New("sender isn't allowed to change that message")
@@ -219,8 +221,15 @@ func applyDelete(client *whatsmeow.Client, store *MessageStore, source types.Mes
 	return store.markDeleted(id, msg.chatJID, at)
 }
 
-// markDeleted keeps a record that there was a message, but not what it said.
+// markDeleted records that a message was deleted. What it said is kept, unless
+// the user has chosen to erase deleted messages.
 func (store *MessageStore) markDeleted(id, chatJID string, at time.Time) error {
+	if !store.eraseDeleted {
+		_, err := store.db.Exec("UPDATE messages SET deleted_at = ? WHERE id = ? AND chat_jid = ? AND deleted_at IS NULL",
+			at.UTC(), id, chatJID)
+		return err
+	}
+
 	tx, err := store.db.Begin()
 	if err != nil {
 		return err

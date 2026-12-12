@@ -45,6 +45,9 @@ type Message struct {
 type MessageStore struct {
 	db       *sql.DB
 	newAudio chan struct{} // Signals that there may be a voice note to transcribe
+
+	// Erase messages their sender deletes, instead of only marking them
+	eraseDeleted bool
 }
 
 // Initialize message store
@@ -91,7 +94,7 @@ func NewMessageStore() (*MessageStore, error) {
 		return nil, fmt.Errorf("failed to create tables: %v", err)
 	}
 
-	store := &MessageStore{db: db, newAudio: make(chan struct{}, 1)}
+	store := &MessageStore{db: db, newAudio: make(chan struct{}, 1), eraseDeleted: strings.EqualFold(os.Getenv(eraseDeletedEnv), "on")}
 	if err := store.migrate(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to update tables: %v", err)
