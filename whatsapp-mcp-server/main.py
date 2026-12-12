@@ -12,7 +12,9 @@ from whatsapp import (
     send_message as whatsapp_send_message,
     send_file as whatsapp_send_file,
     send_audio_message as whatsapp_audio_voice_message,
-    download_media as whatsapp_download_media
+    download_media as whatsapp_download_media,
+    name_chat as whatsapp_name_chat,
+    get_connection_status as whatsapp_get_connection_status
 )
 
 # Initialize FastMCP server
@@ -247,6 +249,34 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
             "success": False,
             "message": "Failed to download media"
         }
+
+@mcp.tool()
+def name_chat(who: str, name: str) -> Dict[str, Any]:
+    """Name a WhatsApp person or group, or change their name. Only use this when the user asks to.
+    The name is stored on this computer only. Nobody else sees it.
+    
+    Args:
+        who: The person's phone number with country code, or the JID of the person or group
+        name: The name to use from now on
+    
+    Returns:
+        A dictionary containing success status and a status message
+    """
+    success, status_message = whatsapp_name_chat(who, name)
+    return {
+        "success": success,
+        "message": status_message
+    }
+
+@mcp.tool()
+def get_connection_status() -> Dict[str, Any]:
+    """Check whether WhatsApp is still linked and new messages are arriving. Use this if messages
+    seem to be missing or out of date, or if sending fails.
+    
+    Returns:
+        A dictionary containing the state, what to do about it, and the time of the newest stored message
+    """
+    return whatsapp_get_connection_status()
 
 if __name__ == "__main__":
     # Initialize and run the server

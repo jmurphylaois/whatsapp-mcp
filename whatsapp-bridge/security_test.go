@@ -130,31 +130,9 @@ func TestDirectPathFromURL(t *testing.T) {
 }
 
 func TestStoreSentMessage(t *testing.T) {
-	t.Chdir(t.TempDir())
+	client, messages := testBridge(t)
 	ctx := context.Background()
-	messages, err := NewMessageStore()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer messages.Close()
-	container, err := sqlstore.New(ctx, "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", waLog.Noop)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer container.Close()
-	device := container.NewDevice()
-	me := types.NewJID("15550000001", types.DefaultUserServer)
-	device.ID = &me
-	device.Account = &waAdv.ADVSignedDeviceIdentity{
-		Details:             []byte{1},
-		AccountSignature:    make([]byte, 64),
-		AccountSignatureKey: make([]byte, 32),
-		DeviceSignature:     make([]byte, 64),
-	}
-	if err := container.PutDevice(ctx, device); err != nil {
-		t.Fatal(err)
-	}
-	client := whatsmeow.NewClient(device, waLog.Noop)
+	me := *client.Store.ID
 
 	phone := types.NewJID("15550000002", types.DefaultUserServer)
 	lid := types.NewJID("99900000002", types.HiddenUserServer)
@@ -194,4 +172,34 @@ func TestStoreSentMessage(t *testing.T) {
 	if got := chatForRecipient(client, messages, stranger, types.EmptyJID); got != stranger {
 		t.Errorf("got %s", got)
 	}
+}
+
+// testBridge returns an unconnected client and an empty store in a temporary folder
+func testBridge(t *testing.T) (*whatsmeow.Client, *MessageStore) {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	ctx := context.Background()
+	messages, err := NewMessageStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { messages.Close() })
+	container, err := sqlstore.New(ctx, "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", waLog.Noop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { container.Close() })
+	device := container.NewDevice()
+	me := types.NewJID("15550000001", types.DefaultUserServer)
+	device.ID = &me
+	device.Account = &waAdv.ADVSignedDeviceIdentity{
+		Details:             []byte{1},
+		AccountSignature:    make([]byte, 64),
+		AccountSignatureKey: make([]byte, 32),
+		DeviceSignature:     make([]byte, 64),
+	}
+	if err := container.PutDevice(ctx, device); err != nil {
+		t.Fatal(err)
+	}
+	return whatsmeow.NewClient(device, waLog.Noop), messages
 }

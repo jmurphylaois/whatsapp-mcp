@@ -1,4 +1,5 @@
 """Run with: uv run python -m unittest"""
+import asyncio
 import json
 import os
 import shutil
@@ -10,11 +11,14 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
+import main
 import whatsapp
 
 # Pat's chat uses a private ID, Sam's a phone number, and both are in a group
 PAT_PN, PAT_LID = "15550000002", "99900000002"
 SAM_PN, SAM_LID = "353870000003", "99900000003"
+KIM_PN, KIM_LID = "15550000004", "99900000004"
+ME = "15550000001"
 GROUP = "15550000002-1600000000@g.us"
 
 
@@ -39,7 +43,12 @@ class WhatsAppTest(unittest.TestCase):
         db.close()
         db = sqlite3.connect(self.dir / "whatsapp.db")
         db.execute("CREATE TABLE whatsmeow_lid_map (lid TEXT PRIMARY KEY, pn TEXT UNIQUE NOT NULL)")
-        db.executemany("INSERT INTO whatsmeow_lid_map VALUES (?, ?)", [(PAT_LID, PAT_PN), (SAM_LID, SAM_PN)])
+        db.executemany("INSERT INTO whatsmeow_lid_map VALUES (?, ?)", 
+                       [(PAT_LID, PAT_PN), (SAM_LID, SAM_PN), (KIM_LID, KIM_PN), ("99900000006", "15550000006")])
+        db.execute("CREATE TABLE whatsmeow_contacts (their_jid TEXT, full_name TEXT, push_name TEXT, business_name TEXT)")
+        db.executemany("INSERT INTO whatsmeow_contacts VALUES (?, ?, ?, ?)", [
+            (f"{KIM_LID}@lid", "", "Kimmy", ""), (f"{KIM_PN}@s.whatsapp.net", "Kim Lee", "Kimmy", ""),
+            ("99900000005@lid", "", "Lou", "")])
         db.commit()
         db.close()
         (self.dir / "api_token").write_text("secret\n")
@@ -93,8 +102,92 @@ class WhatsAppTest(unittest.TestCase):
         (self.dir / "whatsapp.db").unlink()
         self.assertEqual([c.name for c in whatsapp.search_contacts("pat")], ["Pat"])
 
+    def run_sql(self, *statements):
+        db = sqlite3.connect(self.dir / "messages.db")
+        for statement in statements:
+            db.execute(statement)
+        db.commit()
+        db.close()
+
+    def test_group_names(self):
+        for i, sender in enumerate((f"{KIM_LID}@lid", "99900000005", "99900000006", "99900000007")):
+            self.run_sql(f"INSERT INTO messages VALUES ('g{i}', '{GROUP}', '{sender}', 'm{i}', '2026-01-04 10:0{i}:00+00:00', 0, '')")
+        text = whatsapp.list_messages(chat_jid=GROUP, include_context=False)
+        # A saved contact name, a profile name, only a number, and nothing known
+        for expected in ("From: Kim Lee: m0", "From: Lou: m1", "From: +15550000006: m2", "From: 99900000007: m3"):
+            self.assertIn(expected, text)
+        self.run_sql("UPDATE chats SET last_message_time = '2026-01-04 10:00:00+00:00' WHERE name = 'Club'")
+        self.assertEqual(whatsapp.list_chats()[0].last_sender_name, "Kim Lee")
+
+        # A name the user chose wins
+        self.run_sql("CREATE TABLE custom_names (jid TEXT PRIMARY KEY, name TEXT)",
+                     f"INSERT INTO custom_names VALUES ('{KIM_PN}@s.whatsapp.net', 'Kim from work')")
+        self.assertIn("From: Kim from work: m0", whatsapp.list_messages(chat_jid=GROUP, include_context=False))
+
+    def test_replies_reactions_edits_and_deletions(self):
+        self.run_sql(
+            *(f"ALTER TABLE messages ADD COLUMN {c}" for c in ("quoted_id", "quoted_sender", "quoted_text", "edited_at", "deleted_at")),
+            "CREATE TABLE reactions (message_id, chat_jid, sender, emoji, is_from_me, timestamp)",
+            f"""INSERT INTO messages VALUES ('5', '{GROUP}', '{ME}', 'yes, that one', '2026-01-04 10:00:00+00:00', 1, '',
+                '3', '{PAT_LID}', 'group' || char(10) || 'one', '2026-01-04 10:01:00+00:00', NULL)""",
+            f"INSERT INTO messages VALUES ('6', '{GROUP}', '{PAT_LID}', '', '2026-01-04 11:00:00+00:00', 0, 'image', NULL, NULL, NULL, NULL, '2026-01-04 11:01:00+00:00')",
+            f"INSERT INTO messages VALUES ('7', '{GROUP}', '{PAT_LID}', 'ok', '2026-01-04 12:00:00+00:00', 0, '', '5', '{ME}', 'yes', NULL, NULL)",
+            f"INSERT INTO reactions VALUES ('5', '{GROUP}', '{PAT_PN}', '👍', 0, '2026-01-04 10:02:00+00:00')",
+            f"INSERT INTO reactions VALUES ('5', '{GROUP}', '{ME}', '😀', 1, '2026-01-04 10:03:00+00:00')")
+        text = whatsapp.list_messages(chat_jid=GROUP, include_context=False)
+        self.assertIn('From: Me: [replying to Pat: "group one"] yes, that one [edited] [reactions: 👍 Pat, 😀 Me]\n', text)
+        self.assertIn("From: Pat: [deleted message]\n", text)
+        self.assertIn('From: Pat: [replying to Me: "yes"] ok\n', text)
+        context = whatsapp.get_message_context("5", 1, 1)
+        self.assertEqual((context.before[0].id, context.after[0].id), ("4", "6"))
+        self.assertEqual(context.message.reactions[0].sender, "Pat")
+
+    def test_status(self):
+        patch = mock.patch.object(whatsapp, "WHATSAPP_API_BASE_URL", "http://127.0.0.1:1/api")
+        patch.start()
+        self.assertEqual(whatsapp.get_connection_status()["state"], "not_running")
+        self.assertTrue(whatsapp.list_messages().startswith("[WARNING"))
+        patch.stop()
+        bridge = self.start_bridge(self.dir)
+        self.assertEqual(whatsapp.get_connection_status()["newest_message"], "2026-01-03 10:00:00+00:00")
+        self.assertNotIn("WARNING", whatsapp.list_messages())
+        bridge.status = "unlinked"
+        self.assertIn("scan the QR code", whatsapp.get_connection_status()["message"])
+        self.assertIn("WARNING", whatsapp.get_last_interaction(PAT_PN))
+
+    def test_naming(self):
+        bridge = self.start_bridge(self.dir)
+        ok, message = whatsapp.name_chat("+1 (555) 000-0002", "Patricia")
+        self.assertEqual((ok, message), (True, "Pat is now named Patricia"))
+        self.assertEqual(bridge.body, {"jids": [f"{PAT_PN}@s.whatsapp.net", f"{PAT_LID}@lid"], "name": "Patricia"})
+        self.assertTrue(whatsapp.name_chat(GROUP, "The club")[0])
+        self.assertEqual(bridge.body["jids"], [GROUP])
+        self.assertTrue(whatsapp.name_chat("99900000005@lid", "Louise")[0])
+        self.assertEqual(bridge.body["jids"], ["99900000005@lid"])
+        bridge.body = None
+        self.assertFalse(whatsapp.name_chat("+1 555 999 9999", "Nobody")[0])
+        self.assertIsNone(bridge.body)
+
+    def test_mcp_tools(self):
+        """Tool results have to survive the MCP layer, not just the functions behind it."""
+        self.start_bridge(self.dir)
+        for tool, arguments, expected in (
+                ("list_messages", {"query": "direct"}, "From: Pat: direct"),
+                ("list_chats", {"limit": 1}, "Club"),
+                ("get_message_context", {"message_id": "3"}, "group one"),
+                ("get_last_interaction", {"jid": PAT_PN}, "group two"),
+                ("search_contacts", {"query": "pat"}, PAT_PN),
+                ("get_connection_status", {}, "connected"),
+                ("name_chat", {"who": PAT_PN, "name": "P"}, "is now named P")):
+            with self.subTest(tool):
+                self.assertIn(expected, str(asyncio.run(main.mcp.call_tool(tool, arguments))))
+
     def start_bridge(self, outbox):
-        seen = []
+        class Seen(list):
+            status = "connected"
+            body = None
+
+        seen = Seen()
 
         class Handler(BaseHTTPRequestHandler):
             def reply(self, body):
@@ -104,10 +197,11 @@ class WhatsAppTest(unittest.TestCase):
                 self.wfile.write(json.dumps(body).encode())
 
             def do_GET(self):
-                self.reply({"path": str(outbox)})
+                self.reply({"path": str(outbox), "state": seen.status})
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                seen.body = body
                 path = body.get("media_path")
                 seen.append(("media", path, path is not None and os.path.exists(path)))
                 self.reply({"success": True, "message": "ok"})

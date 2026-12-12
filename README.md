@@ -11,6 +11,10 @@ This is a modified copy of [lharries/whatsapp-mcp](https://github.com/lharries/w
 - **Phone number search:** people are found by phone number in any common format, even if their chat uses a private ID.
 - **Media downloads work:** this fixes the 403 error, and files that share a name no longer get mixed up.
 - **Sent messages are saved:** messages Claude sends appear in your local history.
+- **Captions, replies, reactions, edits and deletions:** all are recorded and shown to Claude.
+- **Names in groups:** people you've never messaged directly show by name, not number.
+- **Name chats by asking:** for example, "that number is Pat".
+- **Connection check:** Claude warns you if WhatsApp has been unlinked and newer messages may be missing.
 - **Locked-down API:** the bridge accepts connections only from the same computer, and only with a secret token.
 - **Safer files:** files can only be sent from one outbox folder, and downloads can't be saved outside the store folder.
 - **Starts at login:** a macOS launchd template is included.
@@ -114,20 +118,15 @@ launchctl kickstart -k gui/$(id -u)/com.whatsapp-mcp.bridge
 
 If the build fails, whatsmeow's API has changed and `main.go` needs updating to match.
 
-### Naming a chat yourself
+### Naming a person or group
 
-Some people have no name available, so their chat shows a number. From `whatsapp-bridge`, find the chat, then name it:
+Ask Claude, for example: "name +1 555 000 0002 Pat on WhatsApp". The name is stored only on your computer, and wins over the name WhatsApp has.
 
-```bash
-sqlite3 store/messages.db "SELECT jid, name, last_message_time FROM chats ORDER BY last_message_time DESC LIMIT 20;"
-sqlite3 store/messages.db "UPDATE chats SET name = 'Their Name' WHERE jid = 'THE_JID';"
-```
+### Edited and deleted messages
 
-If the ID ends in `@lid`, this finds its phone number:
+If someone edits a message, the new text replaces the old. If they delete it, the bridge erases its text and media link, and shows Claude only that there was a message. Files you had already downloaded are not removed.
 
-```bash
-sqlite3 store/whatsapp.db "SELECT pn FROM whatsmeow_lid_map WHERE lid = 'ID_WITHOUT_@lid';"
-```
+Messages stored by an older version of the bridge don't have captions, replies or reactions. To get them, link your phone again so that WhatsApp sends its history. How far back that goes is up to WhatsApp.
 
 ### Running the tests
 
@@ -173,6 +172,8 @@ Claude can access the following tools to interact with WhatsApp:
 - **send_message**: Send a WhatsApp message to a specified phone number or group JID
 - **send_file**: Send a file (image, video, raw audio, document) to a specified recipient
 - **send_audio_message**: Send an audio file as a WhatsApp voice message (requires the file to be an .ogg opus file or ffmpeg must be installed)
+- **name_chat**: Name a person or group, on this computer only
+- **get_connection_status**: Check whether WhatsApp is still linked and messages are arriving
 - **download_media**: Download media from a WhatsApp message and get the local file path
 
 ### Media Handling Features
@@ -211,7 +212,7 @@ By default, just the metadata of the media is stored in the local database. The 
 - **QR Code Not Displaying**: If the QR code doesn't appear, try restarting the authentication script. If issues persist, check if your terminal supports displaying QR codes.
 - **WhatsApp Already Logged In**: If your session is already active, the Go bridge will automatically reconnect without showing a QR code.
 - **Device Limit Reached**: WhatsApp limits the number of linked devices. If you reach this limit, you'll need to remove an existing device from WhatsApp on your phone (Settings > Linked Devices).
-- **New messages stop appearing**: WhatsApp may have unlinked the bridge, which can happen after about 20 days. Stop the background service, run `./whatsapp-bridge` in a terminal, scan the QR code if one appears, then start the service again. If no QR code appears and it still doesn't work, see "WhatsApp Out of Sync" below.
+- **New messages stop appearing**: Ask Claude to check the WhatsApp connection. WhatsApp may have unlinked the bridge, which can happen after about 20 days. Stop the background service, run `./whatsapp-bridge` in a terminal, scan the QR code if one appears, then start the service again. If no QR code appears and it still doesn't work, see "WhatsApp Out of Sync" below.
 - **"Missing or wrong API token"**: the bridge and the MCP server are out of step. Restart the bridge, then start a new Claude session.
 - **No Messages Loading**: After initial authentication, it can take several minutes for your message history to load, especially if you have many chats.
 - **WhatsApp Out of Sync**: If your WhatsApp messages get out of sync with the bridge, delete both database files (`whatsapp-bridge/store/messages.db` and `whatsapp-bridge/store/whatsapp.db`) and restart the bridge to re-authenticate.
