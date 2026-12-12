@@ -1,110 +1,125 @@
 # WhatsApp MCP Server
 
-This is a Model Context Protocol (MCP) server for WhatsApp.
+Lets Claude search and read your personal WhatsApp messages, and send messages and files, over the Model Context Protocol (MCP).
 
-With this you can search and read your personal Whatsapp messages (including images, videos, documents, and audio messages), search your contacts and send messages to either individuals or groups. You can also send media files including images, videos, documents, and audio messages.
+It links to your WhatsApp account as a companion device, using [whatsmeow](https://github.com/tulir/whatsmeow). Messages are stored in a SQLite database on your own computer, and only go to Claude when it uses one of the tools.
 
-It connects to your **personal WhatsApp account** directly via the Whatsapp web multidevice API (using the [whatsmeow](https://github.com/tulir/whatsmeow) library). All your messages are stored locally in a SQLite database and only sent to an LLM (such as Claude) when the agent accesses them through tools (which you control).
+This is a modified copy of [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp) by Luke Harries (MIT licence). Changes from the original:
 
-Here's an example of what you can do when it's connected to Claude.
+- **Connects again:** whatsmeow is updated, which fixes `websocket: close 1006 (abnormal closure): unexpected EOF`.
+- **Real names on chats:** names come from your saved contacts, then WhatsApp profile names, then business names. Private IDs (`@lid`) are matched to phone numbers.
+- **Local only:** the bridge's API accepts connections only from the same computer, because it has no password.
+- **Starts at login:** a macOS launchd template is included.
 
-![WhatsApp MCP](./example-use.png)
+> **Caution:** a message someone sends you could contain instructions aimed at Claude. Check anything it offers to send. See [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/).
 
-> To get updates on this and other projects I work on [enter your email here](https://docs.google.com/forms/d/1rTF9wMBTN0vPfzWuQa2BjfGKdKIpTbyeKxhPMcEzgyI/preview)
+## Setup (macOS)
 
-> *Caution:* as with many MCP servers, the WhatsApp MCP is subject to [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/). This means that project injection could lead to private data exfiltration.
+### 1. Install the prerequisites
 
-## Installation
+You need [Homebrew](https://brew.sh), and Apple's command line tools for the C compiler:
 
-### Prerequisites
+```bash
+xcode-select --install
+brew install go uv ffmpeg
+```
 
-- Go
-- Python 3.6+
-- Anthropic Claude Desktop app (or Cursor)
-- UV (Python package manager), install with `curl -LsSf https://astral.sh/uv/install.sh | sh`
-- FFmpeg (_optional_) - Only needed for audio messages. If you want to send audio files as playable WhatsApp voice messages, they must be in `.ogg` Opus format. With FFmpeg installed, the MCP server will automatically convert non-Opus audio files. Without FFmpeg, you can still send raw audio files using the `send_file` tool.
+FFmpeg is optional. It is only used to convert audio into WhatsApp voice messages.
 
-### Steps
+### 2. Download and build
 
-1. **Clone this repository**
+```bash
+git clone https://github.com/jmurphylaois/whatsapp-mcp.git
+cd whatsapp-mcp/whatsapp-bridge
+go build -o whatsapp-bridge .
+```
 
-   ```bash
-   git clone https://github.com/lharries/whatsapp-mcp.git
-   cd whatsapp-mcp
-   ```
+### 3. Link your phone
 
-2. **Run the WhatsApp bridge**
+```bash
+./whatsapp-bridge
+```
 
-   Navigate to the whatsapp-bridge directory and run the Go application:
+On your phone, open **WhatsApp > Settings > Linked Devices > Link a Device** and scan the QR code. Leave the bridge running for a few minutes while your history downloads.
 
-   ```bash
-   cd whatsapp-bridge
-   go run main.go
-   ```
+### 4. Connect Claude
 
-   The first time you run it, you will be prompted to scan a QR code. Scan the QR code with your WhatsApp mobile app to authenticate.
+**Claude Code:** from the top folder of this repo, run:
 
-   After approximately 20 days, you will might need to re-authenticate.
+```bash
+claude mcp add whatsapp -s user -- "$(which uv)" --directory "$(pwd)/whatsapp-mcp-server" run main.py
+```
 
-3. **Connect to the MCP server**
+**Claude Desktop:** add this to `~/Library/Application Support/Claude/claude_desktop_config.json`, inside `mcpServers` if you already have one. Use the output of `which uv` and the full path to this repo:
 
-   Copy the below json with the appropriate {{PATH}} values:
+```json
+{
+  "mcpServers": {
+    "whatsapp": {
+      "command": "/opt/homebrew/bin/uv",
+      "args": ["--directory", "/full/path/to/whatsapp-mcp/whatsapp-mcp-server", "run", "main.py"]
+    }
+  }
+}
+```
 
-   ```json
-   {
-     "mcpServers": {
-       "whatsapp": {
-         "command": "{{PATH_TO_UV}}", // Run `which uv` and place the output here
-         "args": [
-           "--directory",
-           "{{PATH_TO_SRC}}/whatsapp-mcp/whatsapp-mcp-server", // cd into the repo, run `pwd` and enter the output here + "/whatsapp-mcp-server"
-           "run",
-           "main.py"
-         ]
-       }
-     }
-   }
-   ```
+Start a new Claude Code session, or restart Claude Desktop, then ask "list my recent WhatsApp chats".
 
-   For **Claude**, save this as `claude_desktop_config.json` in your Claude Desktop configuration directory at:
+### 5. Start the bridge at login (optional)
 
-   ```
-   ~/Library/Application Support/Claude/claude_desktop_config.json
-   ```
+Link your phone first (step 3), because the background service can't show a QR code. Stop the bridge with **Ctrl+C**, then from the top folder of this repo run:
 
-   For **Cursor**, save this as `mcp.json` in your Cursor configuration directory at:
+```bash
+PLIST=~/Library/LaunchAgents/com.whatsapp-mcp.bridge.plist
+mkdir -p ~/Library/LaunchAgents
+sed -e "s|__REPO__|$(pwd)|g" -e "s|__HOME__|$HOME|g" launchd/whatsapp-bridge.plist.template > "$PLIST"
+launchctl bootstrap gui/$(id -u) "$PLIST"
+```
 
-   ```
-   ~/.cursor/mcp.json
-   ```
+Check it (look for `state = running`):
 
-4. **Restart Claude Desktop / Cursor**
+```bash
+launchctl print gui/$(id -u)/com.whatsapp-mcp.bridge | grep state
+```
 
-   Open Claude Desktop and you should now see WhatsApp as an available integration.
+Stop it:
 
-   Or restart Cursor.
+```bash
+launchctl bootout gui/$(id -u)/com.whatsapp-mcp.bridge
+```
 
-### Windows Compatibility
+Run only one copy of the bridge at a time.
 
-If you're running this project on Windows, be aware that `go-sqlite3` requires **CGO to be enabled** in order to compile and work properly. By default, **CGO is disabled on Windows**, so you need to explicitly enable it and have a C compiler installed.
+### Updating the bridge
 
-#### Steps to get it working:
+If the connection error comes back, WhatsApp has probably stopped accepting this version of whatsmeow. From `whatsapp-bridge`:
 
-1. **Install a C compiler**  
-   We recommend using [MSYS2](https://www.msys2.org/) to install a C compiler for Windows. After installing MSYS2, make sure to add the `ucrt64\bin` folder to your `PATH`.  
-   → A step-by-step guide is available [here](https://code.visualstudio.com/docs/cpp/config-mingw).
+```bash
+go get go.mau.fi/whatsmeow@latest && go mod tidy
+go build -o whatsapp-bridge.new . && mv whatsapp-bridge.new whatsapp-bridge
+launchctl kickstart -k gui/$(id -u)/com.whatsapp-mcp.bridge
+```
 
-2. **Enable CGO and run the app**
+If the build fails, whatsmeow's API has changed and `main.go` needs updating to match.
 
-   ```bash
-   cd whatsapp-bridge
-   go env -w CGO_ENABLED=1
-   go run main.go
-   ```
+### Naming a chat yourself
 
-Without this setup, you'll likely run into errors like:
+Some people have no name available, so their chat shows a number. From `whatsapp-bridge`, find the chat, then name it:
 
-> `Binary was compiled with 'CGO_ENABLED=0', go-sqlite3 requires cgo to work.`
+```bash
+sqlite3 store/messages.db "SELECT jid, name, last_message_time FROM chats ORDER BY last_message_time DESC LIMIT 20;"
+sqlite3 store/messages.db "UPDATE chats SET name = 'Their Name' WHERE jid = 'THE_JID';"
+```
+
+If the ID ends in `@lid`, this finds its phone number:
+
+```bash
+sqlite3 store/whatsapp.db "SELECT pn FROM whatsmeow_lid_map WHERE lid = 'ID_WITHOUT_@lid';"
+```
+
+### Your private data
+
+`whatsapp-bridge/store/` holds your WhatsApp login and all your messages, unencrypted. Git ignores it. Never commit or share it.
 
 ## Architecture Overview
 
@@ -177,6 +192,7 @@ By default, just the metadata of the media is stored in the local database. The 
 - **QR Code Not Displaying**: If the QR code doesn't appear, try restarting the authentication script. If issues persist, check if your terminal supports displaying QR codes.
 - **WhatsApp Already Logged In**: If your session is already active, the Go bridge will automatically reconnect without showing a QR code.
 - **Device Limit Reached**: WhatsApp limits the number of linked devices. If you reach this limit, you'll need to remove an existing device from WhatsApp on your phone (Settings > Linked Devices).
+- **New messages stop appearing**: WhatsApp may have unlinked the bridge, which can happen after about 20 days. Stop the background service, run `./whatsapp-bridge` in a terminal, scan the QR code if one appears, then start the service again. If no QR code appears and it still doesn't work, see "WhatsApp Out of Sync" below.
 - **No Messages Loading**: After initial authentication, it can take several minutes for your message history to load, especially if you have many chats.
 - **WhatsApp Out of Sync**: If your WhatsApp messages get out of sync with the bridge, delete both database files (`whatsapp-bridge/store/messages.db` and `whatsapp-bridge/store/whatsapp.db`) and restart the bridge to re-authenticate.
 
