@@ -8,7 +8,11 @@ This is a modified copy of [lharries/whatsapp-mcp](https://github.com/lharries/w
 
 - **Connects again:** whatsmeow is updated, which fixes `websocket: close 1006 (abnormal closure): unexpected EOF`.
 - **Real names on chats:** names come from your saved contacts, then WhatsApp profile names, then business names. Private IDs (`@lid`) are matched to phone numbers.
-- **Local only:** the bridge's API accepts connections only from the same computer, because it has no password.
+- **Phone number search:** people are found by phone number in any common format, even if their chat uses a private ID.
+- **Media downloads work:** this fixes the 403 error, and files that share a name no longer get mixed up.
+- **Sent messages are saved:** messages Claude sends appear in your local history.
+- **Locked-down API:** the bridge accepts connections only from the same computer, and only with a secret token.
+- **Safer files:** files can only be sent from one outbox folder, and downloads can't be saved outside the store folder.
 - **Starts at login:** a macOS launchd template is included.
 
 > **Caution:** a message someone sends you could contain instructions aimed at Claude. Check anything it offers to send. See [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/).
@@ -90,6 +94,14 @@ launchctl bootout gui/$(id -u)/com.whatsapp-mcp.bridge
 
 Run only one copy of the bridge at a time.
 
+### Sending files
+
+Claude can only send files from your outbox folder, `~/WhatsAppOutbox`, which the bridge creates. Put a file there before asking Claude to send it.
+
+To use a different folder, set `WHATSAPP_OUTBOX` to its full path when you start the bridge. For the login service, add it to the plist under `EnvironmentVariables`.
+
+This limits the WhatsApp tools, not Claude as a whole: if Claude can also run commands on your computer, it could copy a file into the outbox itself.
+
 ### Updating the bridge
 
 If the connection error comes back, WhatsApp has probably stopped accepting this version of whatsmeow. From `whatsapp-bridge`:
@@ -117,9 +129,16 @@ If the ID ends in `@lid`, this finds its phone number:
 sqlite3 store/whatsapp.db "SELECT pn FROM whatsmeow_lid_map WHERE lid = 'ID_WITHOUT_@lid';"
 ```
 
+### Running the tests
+
+```bash
+(cd whatsapp-bridge && go test .)
+(cd whatsapp-mcp-server && uv run python -m unittest)
+```
+
 ### Your private data
 
-`whatsapp-bridge/store/` holds your WhatsApp login and all your messages, unencrypted. Git ignores it. Never commit or share it.
+`whatsapp-bridge/store/` holds your WhatsApp login, all your messages, downloaded media and the API token, unencrypted. Only your user account can open it. Git ignores it. Never commit or share it.
 
 ## Architecture Overview
 
@@ -193,6 +212,7 @@ By default, just the metadata of the media is stored in the local database. The 
 - **WhatsApp Already Logged In**: If your session is already active, the Go bridge will automatically reconnect without showing a QR code.
 - **Device Limit Reached**: WhatsApp limits the number of linked devices. If you reach this limit, you'll need to remove an existing device from WhatsApp on your phone (Settings > Linked Devices).
 - **New messages stop appearing**: WhatsApp may have unlinked the bridge, which can happen after about 20 days. Stop the background service, run `./whatsapp-bridge` in a terminal, scan the QR code if one appears, then start the service again. If no QR code appears and it still doesn't work, see "WhatsApp Out of Sync" below.
+- **"Missing or wrong API token"**: the bridge and the MCP server are out of step. Restart the bridge, then start a new Claude session.
 - **No Messages Loading**: After initial authentication, it can take several minutes for your message history to load, especially if you have many chats.
 - **WhatsApp Out of Sync**: If your WhatsApp messages get out of sync with the bridge, delete both database files (`whatsapp-bridge/store/messages.db` and `whatsapp-bridge/store/whatsapp.db`) and restart the bridge to re-authenticate.
 

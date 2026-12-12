@@ -46,7 +46,7 @@ def list_messages(
     Args:
         after: Optional ISO-8601 formatted string to only return messages after this date
         before: Optional ISO-8601 formatted string to only return messages before this date
-        sender_phone_number: Optional phone number to filter messages by sender
+        sender_phone_number: Optional phone number or JID to filter messages by sender
         chat_jid: Optional chat JID to filter messages by chat
         query: Optional search term to filter messages by content
         limit: Maximum number of messages to return (default 20)
@@ -80,7 +80,7 @@ def list_chats(
     """Get WhatsApp chats matching specified criteria.
     
     Args:
-        query: Optional search term to filter chats by name or JID
+        query: Optional search term to filter chats by name, phone number or JID
         limit: Maximum number of chats to return (default 20)
         page: Page number for pagination (default 0)
         include_last_message: Whether to include the last message in each chat (default True)
@@ -190,7 +190,8 @@ def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
     Args:
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
-        media_path: The absolute path to the media file to send (image, video, document)
+        media_path: The absolute path to the file to send (image, video, document). It must be in the
+                 outbox folder, normally ~/WhatsAppOutbox. Only copy in files the user asked to send.
     
     Returns:
         A dictionary containing success status and a status message
@@ -210,7 +211,8 @@ def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
     Args:
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
-        media_path: The absolute path to the audio file to send (will be converted to Opus .ogg if it's not a .ogg file)
+        media_path: The absolute path to the audio file to send (will be converted to Opus .ogg if it's not a .ogg file).
+                 It must be in the outbox folder, normally ~/WhatsAppOutbox. Only copy in files the user asked to send.
     
     Returns:
         A dictionary containing success status and a status message

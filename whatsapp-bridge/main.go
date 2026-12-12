@@ -49,7 +49,7 @@ type MessageStore struct {
 // Initialize message store
 func NewMessageStore() (*MessageStore, error) {
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := os.MkdirAll(storeDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
 
@@ -203,7 +203,7 @@ type SendMessageRequest struct {
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, outbox string, logger waLog.Logger, recipient string, message string, mediaPath string) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -234,7 +234,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	// Check if we have media to send
 	if mediaPath != "" {
 		// Read media file
-		mediaData, err := os.ReadFile(mediaPath)
+		mediaData, err := readOutboxFile(outbox, mediaPath)
 		if err != nil {
 			return false, fmt.Sprintf("Error reading media file: %v", err)
 		}
@@ -346,7 +346,8 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			}
 		case whatsmeow.MediaDocument:
 			msg.DocumentMessage = &waProto.DocumentMessage{
-				Title:         proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
+				Title:         proto.String(filepath.Base(mediaPath)),
+				FileName:      proto.String(filepath.Base(mediaPath)),
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
@@ -362,13 +363,64 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	// Send message
-	_, err = client.SendMessage(context.Background(), recipientJID, msg)
+	resp, err := client.SendMessage(context.Background(), recipientJID, msg)
 
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err)
 	}
 
+	// WhatsApp doesn't send our own messages back to us, so save a copy here.
+	// The message has gone, so a failure to save must not look like a failed send.
+	if err := storeSentMessage(client, messageStore, recipientJID, resp, message, msg, logger); err != nil {
+		logger.Warnf("Message sent, but not saved to local history: %v", err)
+	}
+
 	return true, fmt.Sprintf("Message sent to %s", recipient)
+}
+
+// storeSentMessage records a message sent through the API in the local history
+func storeSentMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient types.JID, resp whatsmeow.SendResponse, content string, msg *waProto.Message, logger waLog.Logger) error {
+	chat := chatForRecipient(client, messageStore, recipient, resp.Chat)
+	chatJID := chat.String()
+	name := GetChatName(client, messageStore, chat, chatJID, nil, "", logger)
+	if err := messageStore.StoreChat(chatJID, name, resp.Timestamp); err != nil {
+		return err
+	}
+
+	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg)
+	return messageStore.StoreMessage(resp.ID, chatJID, client.Store.ID.User, content, resp.Timestamp, true,
+		mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength)
+}
+
+// chatForRecipient finds the chat a sent message belongs to. One person can be
+// known by phone number or by private ID (@lid), so prefer whichever already
+// has a chat, rather than starting a second one.
+func chatForRecipient(client *whatsmeow.Client, messageStore *MessageStore, recipient, sentTo types.JID) types.JID {
+	recipient = recipient.ToNonAD()
+	candidates := []types.JID{recipient}
+	if !sentTo.IsEmpty() {
+		candidates = append(candidates, sentTo.ToNonAD())
+	}
+	if alt := alternateJID(client, recipient); !alt.IsEmpty() {
+		candidates = append(candidates, alt)
+	}
+
+	best := types.EmptyJID
+	var bestTime time.Time
+	for _, jid := range candidates {
+		var last time.Time
+		err := messageStore.db.QueryRow("SELECT last_message_time FROM chats WHERE jid = ?", jid.String()).Scan(&last)
+		if err == nil && (best.IsEmpty() || last.After(bestTime)) {
+			best, bestTime = jid, last
+		}
+	}
+	if !best.IsEmpty() {
+		return best
+	}
+	if !sentTo.IsEmpty() {
+		return sentTo.ToNonAD()
+	}
+	return recipient
 }
 
 // Extract media info from a message
@@ -561,10 +613,6 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	var fileLength uint64
 	var err error
 
-	// First, check if we already have this file
-	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
-	localPath := ""
-
 	// Get media info from the database
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, err = messageStore.GetMediaInfo(messageID, chatJID)
 
@@ -585,13 +633,13 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("not a media message")
 	}
 
+	// Generate a safe local path that is unique to this message
+	localPath := mediaFilePath(storeDir, chatJID, messageID, filename)
+
 	// Create directory for the chat if it doesn't exist
-	if err := os.MkdirAll(chatDir, 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(localPath), 0700); err != nil {
 		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
 	}
-
-	// Generate a local path for the file
-	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
 
 	// Get absolute path
 	absPath, err := filepath.Abs(localPath)
@@ -613,7 +661,10 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	fmt.Printf("Attempting to download media for message %s in chat %s...\n", messageID, chatJID)
 
 	// Extract direct path from URL
-	directPath := extractDirectPathFromURL(url)
+	directPath, err := directPathFromURL(url)
+	if err != nil {
+		return false, "", "", "", err
+	}
 
 	// Create a downloader that implements DownloadableMessage
 	var waMediaType whatsmeow.MediaType
@@ -647,7 +698,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Save the downloaded media to file
-	if err := os.WriteFile(localPath, mediaData, 0644); err != nil {
+	if err := os.WriteFile(localPath, mediaData, 0600); err != nil {
 		return false, "", "", "", fmt.Errorf("failed to save media file: %v", err)
 	}
 
@@ -655,30 +706,12 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	return true, mediaType, filename, absPath, nil
 }
 
-// Extract direct path from a WhatsApp media URL
-func extractDirectPathFromURL(url string) string {
-	// The direct path is typically in the URL, we need to extract it
-	// Example URL: https://mmg.whatsapp.net/v/t62.7118-24/13812002_698058036224062_3424455886509161511_n.enc?ccb=11-4&oh=...
-
-	// Find the path part after the domain
-	parts := strings.SplitN(url, ".net/", 2)
-	if len(parts) < 2 {
-		return url // Return original URL if parsing fails
-	}
-
-	pathPart := parts[1]
-
-	// Remove query parameters
-	pathPart = strings.SplitN(pathPart, "?", 2)[0]
-
-	// Create proper direct path format
-	return "/" + pathPart
-}
-
 // Start a REST API server to expose the WhatsApp client functionality
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int, token, outbox string, logger waLog.Logger) {
+	mux := http.NewServeMux()
+
 	// Handler for sending messages
-	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -706,7 +739,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
+		success, message := sendWhatsAppMessage(client, messageStore, outbox, logger, req.Recipient, req.Message, req.MediaPath)
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -724,7 +757,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Handler for downloading media
-	http.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -774,14 +807,19 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
-	// Start the server
-	// Only accept connections from this machine: the API has no authentication
+	// Tells the MCP server which folder files can be sent from
+	mux.HandleFunc("/api/outbox", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"path": outbox})
+	})
+
+	// Start the server, reachable only from this machine
 	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
 
 	// Run server in a goroutine so it doesn't block
 	go func() {
-		if err := http.ListenAndServe(serverAddr, nil); err != nil {
+		if err := http.ListenAndServe(serverAddr, requireToken(token, mux)); err != nil {
 			fmt.Printf("REST API server error: %v\n", err)
 		}
 	}()
@@ -796,8 +834,20 @@ func main() {
 	dbLog := waLog.Stdout("Database", "INFO", true)
 
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := secureStoreDir(storeDir); err != nil {
 		logger.Errorf("Failed to create store directory: %v", err)
+		return
+	}
+
+	token, err := loadOrCreateAPIToken(storeDir)
+	if err != nil {
+		logger.Errorf("Failed to set up the API token: %v", err)
+		return
+	}
+
+	outbox, err := outboxDir()
+	if err != nil {
+		logger.Errorf("Failed to set up the outbox folder: %v", err)
 		return
 	}
 
@@ -907,7 +957,7 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, 8080)
+	startRESTServer(client, messageStore, 8080, token, outbox, logger)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -928,23 +978,31 @@ func isNumericName(name string) bool {
 	return name != "" && strings.Trim(name, "0123456789") == ""
 }
 
+// alternateJID returns the private ID for a phone number, or the phone number
+// for a private ID. The result is empty if the other one isn't known.
+func alternateJID(client *whatsmeow.Client, jid types.JID) types.JID {
+	var alt types.JID
+	var err error
+	switch jid.Server {
+	case types.HiddenUserServer:
+		alt, err = client.Store.LIDs.GetPNForLID(context.Background(), jid)
+	case types.DefaultUserServer:
+		alt, err = client.Store.LIDs.GetLIDForPN(context.Background(), jid)
+	}
+	if err != nil || alt.IsEmpty() {
+		return types.EmptyJID
+	}
+	return alt.ToNonAD()
+}
+
 // lookupContactName finds a person's name under either their phone number or
 // their private ID (@lid). Saved contact names win over names people set themselves.
 func lookupContactName(client *whatsmeow.Client, jid types.JID) string {
 	ctx := context.Background()
 	jid = jid.ToNonAD()
 	jids := []types.JID{jid}
-
-	var alt types.JID
-	var err error
-	switch jid.Server {
-	case types.HiddenUserServer:
-		alt, err = client.Store.LIDs.GetPNForLID(ctx, jid)
-	case types.DefaultUserServer:
-		alt, err = client.Store.LIDs.GetLIDForPN(ctx, jid)
-	}
-	if err == nil && !alt.IsEmpty() {
-		jids = append(jids, alt.ToNonAD())
+	if alt := alternateJID(client, jid); !alt.IsEmpty() {
+		jids = append(jids, alt)
 	}
 
 	var pushName, businessName string
