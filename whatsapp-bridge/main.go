@@ -641,7 +641,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Download the media using whatsmeow client
-	mediaData, err := client.Download(downloader)
+	mediaData, err := client.Download(context.Background(), downloader)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
@@ -775,7 +775,8 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Start the server
-	serverAddr := fmt.Sprintf(":%d", port)
+	// Only accept connections from this machine: the API has no authentication
+	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
 
 	// Run server in a goroutine so it doesn't block
@@ -800,14 +801,14 @@ func main() {
 		return
 	}
 
-	container, err := sqlstore.New("sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
 	}
 
 	// Get device store - This contains session information
-	deviceStore, err := container.GetFirstDevice()
+	deviceStore, err := container.GetFirstDevice(context.Background())
 	if err != nil {
 		if err == sql.ErrNoRows {
 			// No device exists, create one
@@ -922,13 +923,59 @@ func main() {
 	client.Disconnect()
 }
 
+// isNumericName reports whether a stored chat name is only an ID or phone number
+func isNumericName(name string) bool {
+	return name != "" && strings.Trim(name, "0123456789") == ""
+}
+
+// lookupContactName finds a person's name under either their phone number or
+// their private ID (@lid). Saved contact names win over names people set themselves.
+func lookupContactName(client *whatsmeow.Client, jid types.JID) string {
+	ctx := context.Background()
+	jid = jid.ToNonAD()
+	jids := []types.JID{jid}
+
+	var alt types.JID
+	var err error
+	switch jid.Server {
+	case types.HiddenUserServer:
+		alt, err = client.Store.LIDs.GetPNForLID(ctx, jid)
+	case types.DefaultUserServer:
+		alt, err = client.Store.LIDs.GetLIDForPN(ctx, jid)
+	}
+	if err == nil && !alt.IsEmpty() {
+		jids = append(jids, alt.ToNonAD())
+	}
+
+	var pushName, businessName string
+	for _, j := range jids {
+		contact, err := client.Store.Contacts.GetContact(ctx, j)
+		if err != nil {
+			continue
+		}
+		if contact.FullName != "" {
+			return contact.FullName
+		}
+		if pushName == "" {
+			pushName = contact.PushName
+		}
+		if businessName == "" {
+			businessName = contact.BusinessName
+		}
+	}
+	if pushName != "" {
+		return pushName
+	}
+	return businessName
+}
+
 // GetChatName determines the appropriate name for a chat based on JID and other info
 func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types.JID, chatJID string, conversation interface{}, sender string, logger waLog.Logger) string {
 	// First, check if chat already exists in database with a name
 	var existingName string
 	err := messageStore.db.QueryRow("SELECT name FROM chats WHERE jid = ?", chatJID).Scan(&existingName)
-	if err == nil && existingName != "" {
-		// Chat exists with a name, use that
+	if err == nil && existingName != "" && (jid.Server == types.GroupServer || !isNumericName(existingName)) {
+		// Chat exists with a real name (not just a number), use that
 		logger.Infof("Using existing chat name for %s: %s", chatJID, existingName)
 		return existingName
 	}
@@ -973,7 +1020,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 		// If we didn't get a name, try group info
 		if name == "" {
-			groupInfo, err := client.GetGroupInfo(jid)
+			groupInfo, err := client.GetGroupInfo(context.Background(), jid)
 			if err == nil && groupInfo.Name != "" {
 				name = groupInfo.Name
 			} else {
@@ -987,15 +1034,10 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		// This is an individual contact
 		logger.Infof("Getting name for contact: %s", chatJID)
 
-		// Just use contact info (full name)
-		contact, err := client.Store.Contacts.GetContact(jid)
-		if err == nil && contact.FullName != "" {
-			name = contact.FullName
-		} else if sender != "" {
-			// Fallback to sender
-			name = sender
-		} else {
-			// Last fallback to JID
+		// Use the saved contact name, then the WhatsApp profile name
+		name = lookupContactName(client, jid)
+		if name == "" {
+			// Last fallback to JID; retried on the next message
 			name = jid.User
 		}
 
