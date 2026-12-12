@@ -5,6 +5,7 @@ from typing import Optional, List, Tuple
 import os.path
 import re
 import sys
+import unicodedata
 from pathlib import Path
 import requests
 import json
@@ -58,6 +59,42 @@ def connect() -> sqlite3.Connection:
 
 def has_table(conn: sqlite3.Connection, name: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
+
+
+def local_time(stored: Optional[str]) -> Optional[datetime]:
+    """Times are stored in UTC, and shown in this computer's time zone."""
+    return datetime.fromisoformat(stored).astimezone() if stored else None
+
+
+def stored_time(text: str) -> str:
+    """Turn a date typed by the user, or by Claude, into the stored format. Dates
+    without a time zone are in this computer's time zone."""
+    return datetime.fromisoformat(text).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S+00:00")
+
+
+# Joins parts of one emoji together, so it has to be left alone
+ZERO_WIDTH_JOINER = "\u200d"
+
+
+def is_hidden(char: str) -> bool:
+    """Line breaks, and invisible characters that can reorder or hide text."""
+    return char != ZERO_WIDTH_JOINER and unicodedata.category(char) in ("Cc", "Cf", "Zl", "Zp", "Cs")
+
+
+def quote(text: Optional[str]) -> str:
+    """Quote text written by someone else, so that nothing inside it can be
+    mistaken for another message or for a note from this program."""
+    text = (text or "").replace("\\", "\\\\").replace('"', '\\"').replace("\r\n", "\n").replace("\n", "\\n")
+    return '"' + "".join(f"\\u{ord(c):04x}" if is_hidden(c) else c for c in text) + '"'
+
+
+def plain_name(name: str) -> str:
+    """A name for use outside quotes. People choose their own names, so remove
+    anything that could pass for the layout around it."""
+    name = "".join(" " if is_hidden(c) else c for c in name)
+    for old, new in ('"', "'"), ("[", "("), ("]", ")"), (":", " -"):
+        name = name.replace(old, new)
+    return " ".join(name.split())[:100] or "(no name)"
 
 
 def phone_digits(text: str) -> Optional[str]:
@@ -174,6 +211,14 @@ class MessageContext:
 def person_name(conn: sqlite3.Connection, who: str) -> str:
     """The best name for a person or group: one the user chose, then their chat's
     name, then WhatsApp's contact details, then their phone number."""
+    name = find_name(conn, who)
+    # "Me" means the user, so nobody else can be called that
+    if re.sub(r"\W", "", unicodedata.normalize("NFKC", name)).casefold() == "me":
+        return f"{name} ({who.split('@')[0]})"
+    return name
+
+
+def find_name(conn: sqlite3.Connection, who: str) -> str:
     ids = person_ids(conn, who)
     marks = placeholders(ids)
     if has_table(conn, "custom_names"):
@@ -231,7 +276,7 @@ def load_messages(conn: sqlite3.Connection, conditions: str, params: list) -> Li
     messages = []
     for row in rows:
         message = Message(
-            timestamp=datetime.fromisoformat(row[0]), sender=row[1], chat_name=row[2], content=row[3],
+            timestamp=local_time(row[0]), sender=row[1], chat_name=row[2], content=row[3],
             is_from_me=row[4], chat_jid=row[5], id=row[6], media_type=row[7],
             sender_name="Me" if row[4] else name_of(row[1]),
             reply_to_sender=name_of(row[8]) if row[8] else None,
@@ -252,12 +297,16 @@ def load_messages(conn: sqlite3.Connection, conditions: str, params: list) -> Li
     return messages
 
 
+# Kinds of message that have a file
+DOWNLOADABLE = ("image", "video", "audio", "document", "sticker")
+
+
 def format_message(message: Message, show_chat_info: bool = True) -> str:
     """Format a single message as one entry of text."""
     output = f"[{message.timestamp:%Y-%m-%d %H:%M:%S}] "
     if show_chat_info and message.chat_name:
-        output += f"Chat: {message.chat_name} "
-    output += f"From: {message.sender_name or message.sender}: "
+        output += f"Chat: {plain_name(message.chat_name)} "
+    output += f"From: {plain_name(message.sender_name or message.sender)}: "
 
     if message.erased:
         return output + "[deleted message]\n"
@@ -267,16 +316,21 @@ def format_message(message: Message, show_chat_info: bool = True) -> str:
         quoted = " ".join(message.reply_to_text.split())
         if len(quoted) > 100:
             quoted = quoted[:100] + "…"
-        output += f"[replying to {message.reply_to_sender or 'someone'}: \"{quoted}\"] "
+        output += f"[replying to {plain_name(message.reply_to_sender or 'someone')}: {quote(quoted)}] "
     if message.media_type:
-        output += f"[{message.media_type} - Message ID: {message.id} - Chat JID: {message.chat_jid}] "
-    output += message.content or ""
+        output += f"[{message.media_type}"
+        if message.media_type in DOWNLOADABLE:
+            # The sender's app chooses the ID
+            output += f" - Message ID: {plain_name(message.id)} - Chat JID: {message.chat_jid}"
+        output += "] "
+    if message.content:
+        output += quote(message.content)
     if message.transcript is not None:
-        output += f'[automatic transcript: "{message.transcript}"]' if message.transcript else "[no speech found]"
+        output += f"[automatic transcript: {quote(message.transcript)}]" if message.transcript else "[no speech found]"
     if message.edited:
         output += " [edited]"
     if message.reactions:
-        output += " [reactions: " + ", ".join(f"{r.emoji} {r.sender}" for r in message.reactions) + "]"
+        output += " [reactions: " + ", ".join(f"{plain_name(r.emoji)} {plain_name(r.sender)}" for r in message.reactions) + "]"
     return output + "\n"
 
 
@@ -307,7 +361,7 @@ def list_messages(
         # Add filters
         if after:
             try:
-                after = datetime.fromisoformat(after)
+                after = stored_time(after)
             except ValueError:
                 raise ValueError(f"Invalid date format for 'after': {after}. Please use ISO-8601 format.")
             
@@ -316,7 +370,7 @@ def list_messages(
 
         if before:
             try:
-                before = datetime.fromisoformat(before)
+                before = stored_time(before)
             except ValueError:
                 raise ValueError(f"Invalid date format for 'before': {before}. Please use ISO-8601 format.")
             
@@ -448,7 +502,7 @@ def list_chats(
             chat = Chat(
                 jid=chat_data[0],
                 name=chat_data[1],
-                last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
+                last_message_time=local_time(chat_data[2]),
                 last_message=chat_data[3],
                 last_sender=chat_data[4],
                 last_sender_name=last_sender_name(conn, chat_data[4], chat_data[5]),
@@ -542,7 +596,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
             chat = Chat(
                 jid=chat_data[0],
                 name=chat_data[1],
-                last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
+                last_message_time=local_time(chat_data[2]),
                 last_message=chat_data[3],
                 last_sender=chat_data[4],
                 last_sender_name=last_sender_name(conn, chat_data[4], chat_data[5]),
@@ -599,7 +653,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
         return Chat(
             jid=chat_data[0],
             name=chat_data[1],
-            last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
+            last_message_time=local_time(chat_data[2]),
             last_message=chat_data[3],
             last_sender=chat_data[4],
             last_sender_name=last_sender_name(conn, chat_data[4], chat_data[5]),
@@ -645,7 +699,7 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
         return Chat(
             jid=chat_data[0],
             name=chat_data[1],
-            last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
+            last_message_time=local_time(chat_data[2]),
             last_message=chat_data[3],
             last_sender=chat_data[4],
             last_sender_name=last_sender_name(conn, chat_data[4], chat_data[5]),
@@ -682,7 +736,11 @@ def get_status(timeout: float = 5) -> dict:
         response.raise_for_status()
         status = response.json()
         state = status["state"]
-        return {"state": state, "since": status.get("since"), "message": STATUS_HELP.get(state, state)}
+        result = {"state": state, "since": status.get("since"), "message": STATUS_HELP.get(state, state)}
+        if status.get("update_recommended"):
+            result["update"] = ("The bridge is getting out of date, and WhatsApp will stop accepting it eventually. "
+                                "Update it soon: see 'Updating the bridge' in the README.")
+        return result
     except requests.HTTPError as e:
         return {"state": "error", "message": f"The bridge refused the request: {e}. Restart the bridge."}
     except (requests.RequestException, RuntimeError):
@@ -704,7 +762,7 @@ def get_connection_status() -> dict:
     conn = connect()
     try:
         row = conn.execute("SELECT timestamp FROM messages ORDER BY timestamp DESC LIMIT 1").fetchone()
-        status["newest_message"] = row[0] if row else None
+        status["newest_message"] = local_time(row[0]).isoformat(" ") if row else None
     finally:
         conn.close()
     return status

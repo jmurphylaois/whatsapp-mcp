@@ -21,20 +21,32 @@ const (
 
 // connectionStatus remembers the last thing WhatsApp said about the connection.
 type connectionStatus struct {
-	mu    sync.Mutex
-	state string
-	since time.Time
+	mu      sync.Mutex
+	state   string
+	since   time.Time
+	alerts  *alerter
+	updates *updateChecker // nil if update checks are turned off
 }
 
-func newConnectionStatus() *connectionStatus {
-	return &connectionStatus{state: stateStarting, since: time.Now()}
+func newConnectionStatus(alerts *alerter) *connectionStatus {
+	return &connectionStatus{state: stateStarting, since: time.Now(), alerts: alerts}
 }
 
 func (s *connectionStatus) set(state string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.state != state {
+	changed := s.state != state
+	if changed {
 		s.state, s.since = state, time.Now()
+	}
+	s.mu.Unlock()
+
+	if !changed {
+		return
+	}
+	if state == stateConnected {
+		s.alerts.clear()
+	} else {
+		s.alerts.raise(state, time.Now())
 	}
 }
 
@@ -68,8 +80,9 @@ func (s *connectionStatus) handleEvent(evt interface{}) {
 
 // StatusResponse is the reply to a status request.
 type StatusResponse struct {
-	State string    `json:"state"`
-	Since time.Time `json:"since"`
+	State             string    `json:"state"`
+	Since             time.Time `json:"since"`
+	UpdateRecommended bool      `json:"update_recommended"`
 }
 
 func (s *connectionStatus) report(client *whatsmeow.Client) StatusResponse {
@@ -77,5 +90,5 @@ func (s *connectionStatus) report(client *whatsmeow.Client) StatusResponse {
 	if state == stateConnected && !client.IsConnected() {
 		state = stateDisconnected
 	}
-	return StatusResponse{State: state, Since: since}
+	return StatusResponse{State: state, Since: since, UpdateRecommended: s.updates.recommended()}
 }

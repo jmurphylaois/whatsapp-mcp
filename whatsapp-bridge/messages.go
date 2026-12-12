@@ -83,7 +83,47 @@ func (store *MessageStore) migrate() error {
 			name TEXT NOT NULL
 		);
 	`)
-	return err
+	if err != nil {
+		return err
+	}
+	return store.convertTimesToUTC()
+}
+
+// convertTimesToUTC rewrites times saved with another offset. They are stored
+// and sorted as text, so summer and winter times mixed together end up in the
+// wrong order.
+func (store *MessageStore) convertTimesToUTC() error {
+	tx, err := store.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, column := range []struct{ table, name string }{{"messages", "timestamp"}, {"chats", "last_message_time"}} {
+		where := " WHERE " + column.name + " NOT LIKE '%+00:00'"
+		rows, err := tx.Query("SELECT rowid, " + column.name + " FROM " + column.table + where)
+		if err != nil {
+			return err
+		}
+		times := map[int64]time.Time{}
+		for rows.Next() {
+			var id int64
+			var at time.Time
+			if err := rows.Scan(&id, &at); err != nil {
+				rows.Close()
+				return err
+			}
+			times[id] = at.UTC()
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		for id, at := range times {
+			if _, err := tx.Exec("UPDATE "+column.table+" SET "+column.name+" = ? WHERE rowid = ?", at, id); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
 }
 
 // messageContext returns the part of a message that says what it replies to.
@@ -94,6 +134,12 @@ func messageContext(msg *waProto.Message) *waE2E.ContextInfo {
 		msg.GetVideoMessage().GetContextInfo(),
 		msg.GetAudioMessage().GetContextInfo(),
 		msg.GetDocumentMessage().GetContextInfo(),
+		msg.GetPtvMessage().GetContextInfo(),
+		msg.GetStickerMessage().GetContextInfo(),
+		msg.GetLocationMessage().GetContextInfo(),
+		msg.GetContactMessage().GetContextInfo(),
+		msg.GetContactsArrayMessage().GetContextInfo(),
+		pollOf(msg).GetContextInfo(),
 	} {
 		if info != nil {
 			return info

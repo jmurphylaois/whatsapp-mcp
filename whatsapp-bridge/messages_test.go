@@ -284,7 +284,8 @@ func TestMigration(t *testing.T) {
 }
 
 func TestConnectionStatus(t *testing.T) {
-	status := newConnectionStatus()
+	var shown []string
+	status := newConnectionStatus(testAlerter(t, &shown))
 	for _, step := range []struct {
 		evt  any
 		want string
@@ -300,5 +301,8 @@ func TestConnectionStatus(t *testing.T) {
 		if got, _ := status.get(); got != step.want {
 			t.Errorf("after %T: %s, want %s", step.evt, got, step.want)
 		}
+	}
+	if len(shown) != 1 || shown[0] != alertTexts[stateUnlinked] {
+		t.Errorf("alerts: %q", shown)
 	}
 }

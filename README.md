@@ -12,11 +12,15 @@ This is a modified copy of [lharries/whatsapp-mcp](https://github.com/lharries/w
 - **Media downloads work:** this fixes the 403 error, and files that share a name no longer get mixed up.
 - **Sent messages are saved:** messages Claude sends appear in your local history.
 - **Captions, replies, reactions, edits and deletions:** all are recorded and shown to Claude.
+- **More kinds of message:** locations, contacts, polls, events, stickers and round video notes are recorded. Poll votes are not.
 - **Names in groups:** people you've never messaged directly show by name, not number.
 - **Name chats by asking:** for example, "that number is Pat".
 - **Voice notes as text:** transcribed on your own computer and searchable. This is optional.
 - **Who's waiting:** Claude can list the chats you haven't answered, or the people who haven't answered you.
 - **Connection check:** Claude warns you if WhatsApp has been unlinked and newer messages may be missing.
+- **Mac alerts:** a notification appears if WhatsApp is unlinked, or the bridge is getting out of date.
+- **Messages can't be faked:** text written by other people is shown to Claude in quotes, so it can't be laid out to look like a message from someone else.
+- **Correct times:** messages sort properly across clock changes, and show in your own time zone.
 - **Locked-down API:** the bridge accepts connections only from the same computer, and only with a secret token.
 - **Safer files:** files can only be sent from one outbox folder, and downloads can't be saved outside the store folder.
 - **Starts at login:** a macOS launchd template is included.
@@ -137,6 +141,14 @@ curl -fL -o models/ggml-large-v3-turbo-q5_0.bin https://huggingface.co/ggerganov
 Then restart the bridge. It transcribes new voice notes as they arrive, and works through those from the last 60 days. Transcripts can contain mistakes, so check anything important against the recording.
 
 To use another model, set `WHISPER_MODEL` to its full path. To turn transcription off, set `WHATSAPP_TRANSCRIBE=off`.
+
+### Mac alerts and update checks
+
+When the bridge runs as a login service, it shows a Mac notification if WhatsApp unlinks it, blocks it or stops accepting its version. The same problem is mentioned at most once a day.
+
+Once a day the bridge asks Go's public module server (proxy.golang.org) for the newest whatsmeow version, and tells you if yours is more than 60 days behind. It sends nothing about you or your messages. It never updates itself: see "Updating the bridge". To turn the check off, set `WHATSAPP_UPDATE_CHECK=off`.
+
+If no notifications appear, look for Script Editor in System Settings > Notifications and allow them.
 
 ### Edited and deleted messages
 

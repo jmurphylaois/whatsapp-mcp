@@ -110,10 +110,12 @@ func (store *MessageStore) Close() error {
 
 // Store a chat in the database
 func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time) error {
+	lastMessageTime = lastMessageTime.UTC()
+
 	// History can arrive after newer messages, so never move a chat back in time
 	var last time.Time
 	if err := store.db.QueryRow("SELECT last_message_time FROM chats WHERE jid = ?", jid).Scan(&last); err == nil && last.After(lastMessageTime) {
-		lastMessageTime = last
+		lastMessageTime = last.UTC()
 	}
 
 	_, err := store.db.Exec(
@@ -142,7 +144,7 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 			url = excluded.url, media_key = excluded.media_key, file_sha256 = excluded.file_sha256,
 			file_enc_sha256 = excluded.file_enc_sha256, file_length = excluded.file_length
 		WHERE deleted_at IS NULL AND is_from_me = excluded.is_from_me`,
-		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
+		id, chatJID, sender, content, timestamp.UTC(), isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
 	)
 	if err == nil && mediaType == "audio" {
 		select {
@@ -219,13 +221,16 @@ func extractTextContent(msg *waProto.Message) string {
 		msg.GetImageMessage().GetCaption(),
 		msg.GetVideoMessage().GetCaption(),
 		msg.GetDocumentMessage().GetCaption(),
+		msg.GetPtvMessage().GetCaption(),
 	} {
 		if caption != "" {
 			return caption
 		}
 	}
 
-	return ""
+	// Locations, contacts, polls and events
+	_, description := describeSpecial(msg)
+	return description
 }
 
 // SendMessageResponse represents the response for the send message API
@@ -480,6 +485,18 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 			vid.GetURL(), vid.GetMediaKey(), vid.GetFileSHA256(), vid.GetFileEncSHA256(), vid.GetFileLength()
 	}
 
+	// Round video notes are sent as a separate type
+	if vid := msg.GetPtvMessage(); vid != nil {
+		return "video", "video_" + time.Now().Format("20060102_150405") + ".mp4",
+			vid.GetURL(), vid.GetMediaKey(), vid.GetFileSHA256(), vid.GetFileEncSHA256(), vid.GetFileLength()
+	}
+
+	// Check for sticker
+	if sticker := msg.GetStickerMessage(); sticker != nil {
+		return "sticker", "sticker_" + time.Now().Format("20060102_150405") + ".webp",
+			sticker.GetURL(), sticker.GetMediaKey(), sticker.GetFileSHA256(), sticker.GetFileEncSHA256(), sticker.GetFileLength()
+	}
+
 	// Check for audio message
 	if aud := msg.GetAudioMessage(); aud != nil {
 		return "audio", "audio_" + time.Now().Format("20060102_150405") + ".ogg",
@@ -496,7 +513,9 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 			doc.GetURL(), doc.GetMediaKey(), doc.GetFileSHA256(), doc.GetFileEncSHA256(), doc.GetFileLength()
 	}
 
-	return "", "", "", nil, nil, nil, 0
+	// Locations, contacts, polls and events have a kind, but no file
+	kind, _ := describeSpecial(msg)
+	return kind, "", "", nil, nil, nil, 0
 }
 
 // Handle regular incoming messages with media support
@@ -682,7 +701,7 @@ func fetchMedia(client *whatsmeow.Client, messageStore *MessageStore, messageID,
 	// Create a downloader that implements DownloadableMessage
 	var waMediaType whatsmeow.MediaType
 	switch mediaType {
-	case "image":
+	case "image", "sticker":
 		waMediaType = whatsmeow.MediaImage
 	case "video":
 		waMediaType = whatsmeow.MediaVideo
@@ -1005,7 +1024,12 @@ func main() {
 	defer messageStore.Close()
 
 	// Setup event handling for messages and history sync
-	status := newConnectionStatus()
+	alerts := newAlerter(storeDir, logger)
+	status := newConnectionStatus(alerts)
+	if updateCheckEnabled() {
+		status.updates = &updateChecker{current: builtVersion(), url: latestURL}
+		go status.updates.checkInBackground(alerts, logger)
+	}
 	client.AddEventHandler(func(evt interface{}) {
 		status.handleEvent(evt)
 		switch v := evt.(type) {
