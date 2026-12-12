@@ -43,7 +43,8 @@ type Message struct {
 
 // Database handler for storing message history
 type MessageStore struct {
-	db *sql.DB
+	db       *sql.DB
+	newAudio chan struct{} // Signals that there may be a voice note to transcribe
 }
 
 // Initialize message store
@@ -90,7 +91,7 @@ func NewMessageStore() (*MessageStore, error) {
 		return nil, fmt.Errorf("failed to create tables: %v", err)
 	}
 
-	store := &MessageStore{db: db}
+	store := &MessageStore{db: db, newAudio: make(chan struct{}, 1)}
 	if err := store.migrate(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to update tables: %v", err)
@@ -140,6 +141,12 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 		WHERE deleted_at IS NULL AND is_from_me = excluded.is_from_me`,
 		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
 	)
+	if err == nil && mediaType == "audio" {
+		select {
+		case store.newAudio <- struct{}{}:
+		default: // Already signalled
+		}
+	}
 	return err
 }
 
@@ -642,16 +649,71 @@ func (d *MediaDownloader) GetMediaType() whatsmeow.MediaType {
 	return d.MediaType
 }
 
+// fetchVoiceNote adapts fetchMedia for the transcriber
+func fetchVoiceNote(client *whatsmeow.Client, messageStore *MessageStore) func(voiceNote) ([]byte, error) {
+	return func(note voiceNote) ([]byte, error) {
+		return fetchMedia(client, messageStore, note.id, note.chatJID)
+	}
+}
+
+// fetchMedia downloads and decrypts the media of a stored message
+func fetchMedia(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) ([]byte, error) {
+	mediaType, _, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, err := messageStore.GetMediaInfo(messageID, chatJID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to find media details: %v", err)
+	}
+
+	// If we don't have all the media info we need, we can't download
+	if url == "" || len(mediaKey) == 0 || len(fileSHA256) == 0 || len(fileEncSHA256) == 0 || fileLength == 0 {
+		return nil, fmt.Errorf("incomplete media information for download")
+	}
+
+	fmt.Printf("Attempting to download media for message %s in chat %s...\n", messageID, chatJID)
+
+	// Extract direct path from URL
+	directPath, err := directPathFromURL(url)
+	if err != nil {
+		return nil, err
+	}
+
+	// Create a downloader that implements DownloadableMessage
+	var waMediaType whatsmeow.MediaType
+	switch mediaType {
+	case "image":
+		waMediaType = whatsmeow.MediaImage
+	case "video":
+		waMediaType = whatsmeow.MediaVideo
+	case "audio":
+		waMediaType = whatsmeow.MediaAudio
+	case "document":
+		waMediaType = whatsmeow.MediaDocument
+	default:
+		return nil, fmt.Errorf("unsupported media type: %s", mediaType)
+	}
+
+	downloader := &MediaDownloader{
+		URL:           url,
+		DirectPath:    directPath,
+		MediaKey:      mediaKey,
+		FileLength:    fileLength,
+		FileSHA256:    fileSHA256,
+		FileEncSHA256: fileEncSHA256,
+		MediaType:     waMediaType,
+	}
+
+	// Download the media using whatsmeow client
+	mediaData, err := client.Download(context.Background(), downloader)
+	if err != nil {
+		return nil, fmt.Errorf("failed to download media: %v", err)
+	}
+	return mediaData, nil
+}
+
 // Function to download media from a message
 func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
 	// Query the database for the message
-	var mediaType, filename, url string
-	var mediaKey, fileSHA256, fileEncSHA256 []byte
-	var fileLength uint64
-	var err error
-
 	// Get media info from the database
-	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, err = messageStore.GetMediaInfo(messageID, chatJID)
+	mediaType, filename, _, _, _, _, _, err := messageStore.GetMediaInfo(messageID, chatJID)
 
 	if err != nil {
 		// Try to get basic info if extended info isn't available
@@ -690,48 +752,9 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return true, mediaType, filename, absPath, nil
 	}
 
-	// If we don't have all the media info we need, we can't download
-	if url == "" || len(mediaKey) == 0 || len(fileSHA256) == 0 || len(fileEncSHA256) == 0 || fileLength == 0 {
-		return false, "", "", "", fmt.Errorf("incomplete media information for download")
-	}
-
-	fmt.Printf("Attempting to download media for message %s in chat %s...\n", messageID, chatJID)
-
-	// Extract direct path from URL
-	directPath, err := directPathFromURL(url)
+	mediaData, err := fetchMedia(client, messageStore, messageID, chatJID)
 	if err != nil {
 		return false, "", "", "", err
-	}
-
-	// Create a downloader that implements DownloadableMessage
-	var waMediaType whatsmeow.MediaType
-	switch mediaType {
-	case "image":
-		waMediaType = whatsmeow.MediaImage
-	case "video":
-		waMediaType = whatsmeow.MediaVideo
-	case "audio":
-		waMediaType = whatsmeow.MediaAudio
-	case "document":
-		waMediaType = whatsmeow.MediaDocument
-	default:
-		return false, "", "", "", fmt.Errorf("unsupported media type: %s", mediaType)
-	}
-
-	downloader := &MediaDownloader{
-		URL:           url,
-		DirectPath:    directPath,
-		MediaKey:      mediaKey,
-		FileLength:    fileLength,
-		FileSHA256:    fileSHA256,
-		FileEncSHA256: fileEncSHA256,
-		MediaType:     waMediaType,
-	}
-
-	// Download the media using whatsmeow client
-	mediaData, err := client.Download(context.Background(), downloader)
-	if err != nil {
-		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
 
 	// Save the downloaded media to file
@@ -744,7 +767,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int, token, outbox string, status *connectionStatus, logger waLog.Logger) {
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int, token, outbox string, status *connectionStatus, voice *transcriber, logger waLog.Logger) {
 	mux := http.NewServeMux()
 
 	// Handler for sending messages
@@ -854,6 +877,34 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(status.report(client))
+	})
+
+	// Transcribes one voice note
+	mux.HandleFunc("/api/transcribe", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req DownloadMediaRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+		note := voiceNote{id: req.MessageID, chatJID: req.ChatJID}
+		if mediaType, _, _, _, _, _, _, err := messageStore.GetMediaInfo(note.id, note.chatJID); err != nil || mediaType != "audio" {
+			http.Error(w, "No voice note found with that message ID and chat JID", http.StatusNotFound)
+			return
+		}
+		text, done := messageStore.transcript(note)
+		if !done {
+			var err error
+			if text, err = transcribeNote(voice, messageStore, note, fetchVoiceNote(client, messageStore)); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"text": text})
 	})
 
 	// Names a person or group
@@ -971,8 +1022,16 @@ func main() {
 		}
 	})
 
+	// Transcribe voice notes as they arrive, if that's been set up
+	voice := newTranscriber()
+	if voice == nil {
+		logger.Infof("Voice note transcription is off or not set up")
+	} else {
+		go transcribeInBackground(voice, messageStore, client.IsLoggedIn, fetchVoiceNote(client, messageStore), logger)
+	}
+
 	// Start the REST API first, so it can report problems connecting
-	startRESTServer(client, messageStore, 8080, token, outbox, status, logger)
+	startRESTServer(client, messageStore, 8080, token, outbox, status, voice, logger)
 
 	// Create channel to track connection success
 	connected := make(chan bool, 1)

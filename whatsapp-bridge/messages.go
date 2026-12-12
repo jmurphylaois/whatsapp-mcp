@@ -66,6 +66,15 @@ func (store *MessageStore) migrate() error {
 			PRIMARY KEY (message_id, chat_jid, sender)
 		);
 
+		-- What was said in voice notes. The text is NULL if it hasn't worked yet.
+		CREATE TABLE IF NOT EXISTS transcripts (
+			message_id TEXT,
+			chat_jid TEXT,
+			text TEXT,
+			attempts INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (message_id, chat_jid)
+		);
+
 		-- Names the user chose. These win over every other source.
 		CREATE TABLE IF NOT EXISTS custom_names (
 			jid TEXT PRIMARY KEY,
@@ -223,8 +232,10 @@ func (store *MessageStore) markDeleted(id, chatJID string, at time.Time) error {
 		WHERE id = ? AND chat_jid = ? AND deleted_at IS NULL`, at.UTC(), id, chatJID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("DELETE FROM reactions WHERE message_id = ? AND chat_jid = ?", id, chatJID); err != nil {
-		return err
+	for _, table := range []string{"reactions", "transcripts"} {
+		if _, err := tx.Exec("DELETE FROM "+table+" WHERE message_id = ? AND chat_jid = ?", id, chatJID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

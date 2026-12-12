@@ -14,6 +14,8 @@ This is a modified copy of [lharries/whatsapp-mcp](https://github.com/lharries/w
 - **Captions, replies, reactions, edits and deletions:** all are recorded and shown to Claude.
 - **Names in groups:** people you've never messaged directly show by name, not number.
 - **Name chats by asking:** for example, "that number is Pat".
+- **Voice notes as text:** transcribed on your own computer and searchable. This is optional.
+- **Who's waiting:** Claude can list the chats you haven't answered, or the people who haven't answered you.
 - **Connection check:** Claude warns you if WhatsApp has been unlinked and newer messages may be missing.
 - **Locked-down API:** the bridge accepts connections only from the same computer, and only with a secret token.
 - **Safer files:** files can only be sent from one outbox folder, and downloads can't be saved outside the store folder.
@@ -122,9 +124,23 @@ If the build fails, whatsmeow's API has changed and `main.go` needs updating to 
 
 Ask Claude, for example: "name +1 555 000 0002 Pat on WhatsApp". The name is stored only on your computer, and wins over the name WhatsApp has.
 
+### Voice notes (optional)
+
+Voice notes can be turned into text with [whisper.cpp](https://github.com/ggml-org/whisper.cpp). It runs on your computer, so the audio isn't sent anywhere. From `whatsapp-bridge`, install it and download a speech model (about 550 MB):
+
+```bash
+brew install whisper.cpp ffmpeg
+mkdir -p models
+curl -fL -o models/ggml-large-v3-turbo-q5_0.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
+```
+
+Then restart the bridge. It transcribes new voice notes as they arrive, and works through those from the last 60 days. Transcripts can contain mistakes, so check anything important against the recording.
+
+To use another model, set `WHISPER_MODEL` to its full path. To turn transcription off, set `WHATSAPP_TRANSCRIBE=off`.
+
 ### Edited and deleted messages
 
-If someone edits a message, the new text replaces the old. If they delete it, the bridge erases its text and media link, and shows Claude only that there was a message. Files you had already downloaded are not removed.
+If someone edits a message, the new text replaces the old. If they delete it, the bridge erases its text, transcript and media link, and shows Claude only that there was a message. Files you had already downloaded are not removed.
 
 Messages stored by an older version of the bridge don't have captions, replies or reactions. To get them, link your phone again so that WhatsApp sends its history. How far back that goes is up to WhatsApp.
 
@@ -173,6 +189,8 @@ Claude can access the following tools to interact with WhatsApp:
 - **send_file**: Send a file (image, video, raw audio, document) to a specified recipient
 - **send_audio_message**: Send an audio file as a WhatsApp voice message (requires the file to be an .ogg opus file or ffmpeg must be installed)
 - **name_chat**: Name a person or group, on this computer only
+- **transcribe_voice_note**: Turn one voice note into text
+- **list_unanswered_chats**: List chats waiting for a reply from you, or from them
 - **get_connection_status**: Check whether WhatsApp is still linked and messages are arriving
 - **download_media**: Download media from a WhatsApp message and get the local file path
 

@@ -10,3 +10,6 @@
 claude_desktop_config.json
 whatsapp.log
 *.log
+
+# Speech model for voice notes
+/whatsapp-bridge/models/

@@ -1,5 +1,5 @@
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field
 from typing import Optional, List, Tuple
 import os.path
@@ -140,6 +140,7 @@ class Message:
     reply_to_text: Optional[str] = None
     edited: bool = False
     deleted: bool = False
+    transcript: Optional[str] = None
     reactions: List[Reaction] = field(default_factory=list)
 
 @dataclass
@@ -225,6 +226,7 @@ def load_messages(conn: sqlite3.Connection, conditions: str, params: list) -> Li
         return names[who]
 
     reactions_stored = has_table(conn, "reactions")
+    transcripts_stored = has_table(conn, "transcripts")
     messages = []
     for row in rows:
         message = Message(
@@ -240,6 +242,10 @@ def load_messages(conn: sqlite3.Connection, conditions: str, params: list) -> Li
                 for emoji, sender, from_me in conn.execute(
                     "SELECT emoji, sender, is_from_me FROM reactions WHERE message_id = ? AND chat_jid = ? ORDER BY timestamp",
                     (message.id, message.chat_jid))]
+        if transcripts_stored and message.media_type == "audio":
+            found = conn.execute("SELECT text FROM transcripts WHERE message_id = ? AND chat_jid = ?",
+                                 (message.id, message.chat_jid)).fetchone()
+            message.transcript = found[0] if found else None
         messages.append(message)
     return messages
 
@@ -261,6 +267,8 @@ def format_message(message: Message, show_chat_info: bool = True) -> str:
     if message.media_type:
         output += f"[{message.media_type} - Message ID: {message.id} - Chat JID: {message.chat_jid}] "
     output += message.content or ""
+    if message.transcript is not None:
+        output += f'[automatic transcript: "{message.transcript}"]' if message.transcript else "[no speech found]"
     if message.edited:
         output += " [edited]"
     if message.reactions:
@@ -322,8 +330,13 @@ def list_messages(
             params.extend(ids)
             
         if query:
-            where_clauses.append("LOWER(messages.content) LIKE LOWER(?)")
+            clause = "LOWER(messages.content) LIKE LOWER(?)"
             params.append(f"%{query}%")
+            if has_table(conn, "transcripts"):
+                clause += """ OR EXISTS (SELECT 1 FROM transcripts t WHERE t.message_id = messages.id
+                    AND t.chat_jid = messages.chat_jid AND LOWER(t.text) LIKE LOWER(?))"""
+                params.append(f"%{query}%")
+            where_clauses.append(f"({clause})")
             
         conditions = "WHERE " + " AND ".join(where_clauses) if where_clauses else ""
         result = load_messages(conn, f"{conditions} ORDER BY messages.timestamp DESC LIMIT ? OFFSET ?",
@@ -691,6 +704,73 @@ def get_connection_status() -> dict:
     finally:
         conn.close()
     return status
+
+
+def transcribe_voice_note(message_id: str, chat_jid: str) -> Tuple[bool, str]:
+    """Transcribe one voice note, or return the transcript if it already has one."""
+    try:
+        response = requests.post(f"{WHATSAPP_API_BASE_URL}/transcribe", json={"message_id": message_id, "chat_jid": chat_jid},
+                                 headers=api_headers(), timeout=900)
+        if response.status_code == 200:
+            return True, response.json()["text"]
+        return False, response.text.strip()
+    except (requests.RequestException, RuntimeError, ValueError, KeyError) as e:
+        return False, f"Request error: {e}"
+
+
+def list_unanswered_chats(days: int = 14, waiting_on: str = "me", include_groups: bool = False, limit: int = 30) -> List[dict]:
+    """Chats where the last word was theirs (waiting_on "me") or the user's ("them")."""
+    if waiting_on not in ("me", "them"):
+        raise ValueError('waiting_on must be "me" or "them"')
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=days)
+    conn = connect()
+    try:
+        present = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+        not_deleted = "AND messages.deleted_at IS NULL" if "deleted_at" in present else ""
+        me = own_number(conn)
+        mine = {i for i in person_ids(conn, me) if "@" in i} if me else set()
+
+        # One person can have two chats, under their number and private ID.
+        # Stored dates have mixed time zones, so compare them as dates.
+        latest, people = {}, {}
+        for message_id, jid, stamp, from_me in conn.execute(f"""
+                SELECT id, chat_jid, timestamp, is_from_me FROM messages
+                WHERE timestamp > ? {not_deleted}""", (f"{cutoff - timedelta(days=1):%Y-%m-%d}",)):
+            server = jid.split("@")[-1]
+            if server not in ("s.whatsapp.net", "lid", "g.us") or jid in mine or jid == "0@s.whatsapp.net":
+                continue
+            at = datetime.fromisoformat(stamp)
+            if jid not in people:
+                people[jid] = person_ids(conn, jid)[0]
+            key = people[jid]
+            if at >= cutoff and (key not in latest or at > latest[key][0]):
+                latest[key] = (at, message_id, jid, bool(from_me))
+
+        results = []
+        for at, message_id, jid, from_me in sorted(latest.values(), key=lambda item: item[0], reverse=True):
+            is_group = jid.endswith("@g.us")
+            if from_me != (waiting_on == "them") or (is_group and not include_groups):
+                continue
+            message = load_messages(conn, "WHERE messages.id = ? AND messages.chat_jid = ?", [message_id, jid])[0]
+            # A reaction is often the reply
+            reacted_by_me = any(r.sender == "Me" for r in message.reactions)
+            if (reacted_by_me and waiting_on == "me") or (
+                    waiting_on == "them" and any(r.sender != "Me" for r in message.reactions)):
+                continue
+            number = next((i for i in person_ids(conn, jid) if i.endswith("@s.whatsapp.net")), None)
+            results.append({
+                "name": person_name(conn, jid),
+                "phone_number": number.split("@")[0] if number and not is_group else None,
+                "chat_jid": jid,
+                "hours_waiting": round((now - at).total_seconds() / 3600, 1),
+                "last_message": format_message(message, show_chat_info=False).strip(),
+            })
+            if len(results) >= limit:
+                break
+        return results
+    finally:
+        conn.close()
 
 
 def name_chat(who: str, name: str) -> Tuple[bool, str]:

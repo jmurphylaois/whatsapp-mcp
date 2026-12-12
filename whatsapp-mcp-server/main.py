@@ -14,6 +14,8 @@ from whatsapp import (
     send_audio_message as whatsapp_audio_voice_message,
     download_media as whatsapp_download_media,
     name_chat as whatsapp_name_chat,
+    transcribe_voice_note as whatsapp_transcribe_voice_note,
+    list_unanswered_chats as whatsapp_list_unanswered_chats,
     get_connection_status as whatsapp_get_connection_status
 )
 
@@ -50,7 +52,7 @@ def list_messages(
         before: Optional ISO-8601 formatted string to only return messages before this date
         sender_phone_number: Optional phone number or JID to filter messages by sender
         chat_jid: Optional chat JID to filter messages by chat
-        query: Optional search term to filter messages by content
+        query: Optional search term to filter messages by content, including what was said in voice notes
         limit: Maximum number of messages to return (default 20)
         page: Page number for pagination (default 0)
         include_context: Whether to include messages before and after matches (default True)
@@ -267,6 +269,40 @@ def name_chat(who: str, name: str) -> Dict[str, Any]:
         "success": success,
         "message": status_message
     }
+
+@mcp.tool()
+def transcribe_voice_note(message_id: str, chat_jid: str) -> Dict[str, Any]:
+    """Turn a WhatsApp voice note into text, on this computer. New voice notes are transcribed
+    automatically, so this is only needed for one that has no transcript in list_messages.
+    Transcripts are made by a speech model and can contain mistakes.
+    
+    Args:
+        message_id: The ID of the voice note's message
+        chat_jid: The JID of the chat containing the message
+    
+    Returns:
+        A dictionary containing success status and the transcript, or the reason it failed
+    """
+    success, text = whatsapp_transcribe_voice_note(message_id, chat_jid)
+    return {"success": success, "transcript" if success else "message": text}
+
+@mcp.tool()
+def list_unanswered_chats(
+    days: int = 14,
+    waiting_on: str = "me",
+    include_groups: bool = False,
+    limit: int = 30
+) -> List[Dict[str, Any]]:
+    """List WhatsApp chats waiting for a reply, newest first. Not every last message needs an
+    answer ("thanks!"), so judge from the text which ones do.
+    
+    Args:
+        days: Only include chats whose last message is this recent (default 14)
+        waiting_on: "me" for chats the user hasn't answered, "them" for people who haven't answered the user
+        include_groups: Whether to include group chats (default False)
+        limit: Maximum number of chats to return (default 30)
+    """
+    return whatsapp_list_unanswered_chats(days, waiting_on, include_groups, limit)
 
 @mcp.tool()
 def get_connection_status() -> Dict[str, Any]:

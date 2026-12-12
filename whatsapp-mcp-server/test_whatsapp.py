@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
@@ -142,6 +143,55 @@ class WhatsAppTest(unittest.TestCase):
         self.assertEqual((context.before[0].id, context.after[0].id), ("4", "6"))
         self.assertEqual(context.message.reactions[0].sender, "Pat")
 
+    def test_transcripts(self):
+        self.run_sql(
+            "CREATE TABLE transcripts (message_id, chat_jid, text, attempts)",
+            *(f"INSERT INTO messages VALUES ('a{i}', '{PAT_LID}@lid', '{PAT_LID}', '', '2026-01-05 10:0{i}:00+00:00', 0, 'audio')" for i in range(3)),
+            f"INSERT INTO transcripts VALUES ('a0', '{PAT_LID}@lid', 'The trailer is ready', 1)",
+            f"INSERT INTO transcripts VALUES ('a1', '{PAT_LID}@lid', '', 1)",
+            f"INSERT INTO transcripts VALUES ('a2', '{PAT_LID}@lid', NULL, 1)")
+        text = whatsapp.list_messages(query="TRAILER", include_context=False)
+        self.assertEqual(text.count("From:"), 1)
+        self.assertIn('[automatic transcript: "The trailer is ready"]', text)
+        text = whatsapp.list_messages(chat_jid=PAT_PN, include_context=False)
+        self.assertEqual((text.count("[no speech found]"), text.count("transcript:")), (1, 1))
+
+    def test_unanswered(self):
+        now = datetime.now(timezone.utc)
+
+        def stamp(hours, zone=timezone.utc):
+            return (now - timedelta(hours=hours)).astimezone(zone).strftime("%Y-%m-%d %H:%M:%S%z")[:-2] + ":00"
+
+        def add(id, chat, sender, hours, from_me=0, zone=timezone.utc):
+            self.run_sql(f"INSERT OR IGNORE INTO chats VALUES ('{chat}', '', '{stamp(hours)}')",
+                         f"INSERT INTO messages VALUES ('{id}', '{chat}', '{sender}', 'text {id}', '{stamp(hours, zone)}', {from_me}, '')")
+
+        def names(**options):
+            return [c["name"] for c in whatsapp.list_unanswered_chats(**options)]
+
+        add("me", f"{ME}@s.whatsapp.net", ME, 1, 1)
+        add("p1", f"{PAT_LID}@lid", PAT_LID, 5)
+        add("s1", f"{SAM_PN}@s.whatsapp.net", SAM_PN, 4)
+        # Answered 90 minutes ago, but the text of the date sorts before "s1" in another zone
+        add("s2", f"{SAM_PN}@s.whatsapp.net", ME, 3.5, 1, timezone(timedelta(hours=-5)))
+        add("k1", f"{KIM_LID}@lid", KIM_LID, 30)
+        add("g1", GROUP, PAT_LID, 2)
+        add("old", "99900000005@lid", "99900000005", 24 * 20)
+        self.assertEqual(names(), ["Pat", "Kim Lee"])
+        self.assertEqual(names(include_groups=True), ["Club", "Pat", "Kim Lee"])
+        self.assertEqual(names(waiting_on="them"), ["Sam"])
+        self.assertEqual(names(days=1), ["Pat"])
+        self.assertIn("Lou", names(days=30))
+        found = whatsapp.list_unanswered_chats()[0]
+        self.assertEqual((found["phone_number"], found["hours_waiting"]), (PAT_PN, 5.0))
+        self.assertTrue(found["last_message"].endswith("From: Pat: text p1"))
+
+        # Answered in the other chat for the same person, and with a reaction
+        add("k2", f"{KIM_PN}@s.whatsapp.net", ME, 10, 1)
+        self.run_sql("CREATE TABLE reactions (message_id, chat_jid, sender, emoji, is_from_me, timestamp)",
+                     f"INSERT INTO reactions VALUES ('p1', '{PAT_LID}@lid', '{ME}', '👍', 1, '{stamp(1)}')")
+        self.assertEqual(names(), [])
+
     def test_status(self):
         patch = mock.patch.object(whatsapp, "WHATSAPP_API_BASE_URL", "http://127.0.0.1:1/api")
         patch.start()
@@ -178,6 +228,8 @@ class WhatsAppTest(unittest.TestCase):
                 ("get_last_interaction", {"jid": PAT_PN}, "group two"),
                 ("search_contacts", {"query": "pat"}, PAT_PN),
                 ("get_connection_status", {}, "connected"),
+                ("list_unanswered_chats", {"days": 36500}, "Pat"),
+                ("transcribe_voice_note", {"message_id": "1", "chat_jid": "x@lid"}, "hello there"),
                 ("name_chat", {"who": PAT_PN, "name": "P"}, "is now named P")):
             with self.subTest(tool):
                 self.assertIn(expected, str(asyncio.run(main.mcp.call_tool(tool, arguments))))
@@ -204,7 +256,7 @@ class WhatsAppTest(unittest.TestCase):
                 seen.body = body
                 path = body.get("media_path")
                 seen.append(("media", path, path is not None and os.path.exists(path)))
-                self.reply({"success": True, "message": "ok"})
+                self.reply({"success": True, "message": "ok", "text": "hello there"})
 
             def log_message(self, *args):
                 pass
